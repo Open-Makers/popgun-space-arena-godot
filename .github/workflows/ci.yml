@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: "4.8-stable"
+  GODOT_LINUX_SHA256: "df6cc1aa1dab73ae61bfe9607a4cbcd8e9d8312f1c2792bc7234c2c3bb3b8893"
+
+jobs:
+  validate:
+    name: Hygiene & Godot Headless Import
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run repository hygiene & workflow security checks
+        run: |
+          shellcheck scripts/install-sdk.sh scripts/check-hygiene.sh
+          ./scripts/check-hygiene.sh
+
+      - name: Install pinned PopGun Godot SDK (SHA-256 verified)
+        run: ./scripts/install-sdk.sh
+
+      - name: Download pinned Godot headless binary (SHA-256 verified)
+        run: |
+          tmp_dir="$(mktemp -d)"
+          url="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          curl -fsSL --retry 3 --retry-delay 2 "${url}" -o "${tmp_dir}/godot.zip"
+          printf '%s  %s\n' "${GODOT_LINUX_SHA256}" "${tmp_dir}/godot.zip" | sha256sum -c -
+          unzip -q "${tmp_dir}/godot.zip" -d "${tmp_dir}/bin"
+          chmod +x "${tmp_dir}/bin/Godot_v${GODOT_VERSION}_linux.x86_64"
+          printf 'GODOT_BIN=%s\n' "${tmp_dir}/bin/Godot_v${GODOT_VERSION}_linux.x86_64" >> "${GITHUB_ENV}"
+
+      - name: Headless Godot import & script parse check
+        run: |
+          set -o pipefail
+          "${GODOT_BIN}" --headless --path . --import --quit 2>&1 | tee import.log
+          if grep -E 'Unrecognized UID|Cannot open file|Parse Error|SCRIPT ERROR' import.log; then
+            printf 'error: Godot import reported errors\n' >&2
+            exit 1
+          fi

@@ -722,6 +722,13 @@ func _build_ui() -> void:
 	header.add_theme_color_override("font_color", Color(0.18, 0.95, 1.0))
 	outer_vb.add_child(header)
 
+	var version_lbl := Label.new()
+	version_lbl.text = str(ProjectSettings.get_setting("application/config/version", "dev"))
+	version_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	version_lbl.add_theme_font_size_override("font_size", 11)
+	version_lbl.add_theme_color_override("font_color", Color(0.55, 0.72, 0.85))
+	outer_vb.add_child(version_lbl)
+
 	_error_banner = Label.new()
 	_error_banner.visible = false
 	_error_banner.autowrap_mode = TextServer.AUTOWRAP_WORD

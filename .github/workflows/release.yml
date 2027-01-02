@@ -1,0 +1,364 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.28.2)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SLUG: "popgun-arena"
+  APP_NAME: "PopGun Arena"
+  WIN_EXE: "PopGunArena.exe"
+  UNINSTALL_KEY: "PopGunArena"
+  BUNDLE_ID: "gg.maxc.popgun.arena"
+  URL_SCHEME: "popgun"
+  GAME_REPO: "Open-Makers/popgun-space-arena-godot"
+  GODOT_VERSION: "4.8-stable"
+  GODOT_TEMPLATE_DIR: "4.8.stable"
+  GODOT_LINUX_SHA256: "df6cc1aa1dab73ae61bfe9607a4cbcd8e9d8312f1c2792bc7234c2c3bb3b8893"
+  GODOT_TEMPLATES_SHA256: "b8469c093e25fab3b78c8e3e12474cd962550116ba363eac7bb83adc9c730c78"
+  NFPM_SHA256: "e0bdebb4da741c4aa36a807543769fef350f0c9c444e4838b57477162af75456"
+  APPIMAGETOOL_SHA256: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+  TYPE2_RUNTIME_VERSION: "20251108"
+  TYPE2_RUNTIME_SHA256: "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+
+jobs:
+  preflight:
+    name: Validate Tag & Ancestry
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      tag_sha: ${{ steps.validate.outputs.tag_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate tag format and main ancestry
+        id: validate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf '::error::Tag "%s" does not match ^v[0-9]+\.[0-9]+\.[0-9]+$\n' "$tag" >&2
+            exit 1
+          fi
+
+          git fetch --no-tags --force origin main:refs/remotes/origin/main "refs/tags/${tag}:refs/tags/${tag}"
+          tag_sha="$(git rev-parse "${tag}^{commit}")"
+          if ! git merge-base --is-ancestor "$tag_sha" origin/main; then
+            printf '::error::Tag %s (%s) is not an ancestor of origin/main\n' "$tag" "$tag_sha" >&2
+            exit 1
+          fi
+
+          printf 'version=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          printf 'tag_sha=%s\n' "$tag_sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Export & Package Windows / Linux
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag_sha }}
+          persist-credentials: false
+
+      - name: Run repository hygiene check
+        run: ./scripts/check-hygiene.sh
+
+      - name: Install packaging tools (NSIS, nfpm, appimagetool)
+        run: |
+          set -euo pipefail
+          sudo apt-get -o DPkg::Lock::Timeout=60 update -qq
+          sudo apt-get -o DPkg::Lock::Timeout=60 install -y -qq nsis unzip curl
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL --retry 3 --retry-delay 2 -o "${tmp_dir}/nfpm.deb" \
+            "https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_amd64.deb"
+          printf '%s  %s\n' "$NFPM_SHA256" "${tmp_dir}/nfpm.deb" | sha256sum -c -
+          sudo dpkg -i "${tmp_dir}/nfpm.deb"
+
+          curl -fsSL --retry 3 --retry-delay 2 -o "${tmp_dir}/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+          printf '%s  %s\n' "$APPIMAGETOOL_SHA256" "${tmp_dir}/appimagetool" | sha256sum -c -
+          sudo install -m 0755 "${tmp_dir}/appimagetool" /usr/local/bin/appimagetool
+
+          curl -fsSL --retry 3 --retry-delay 2 -o "${tmp_dir}/runtime-x86_64" \
+            "https://github.com/AppImage/type2-runtime/releases/download/${TYPE2_RUNTIME_VERSION}/runtime-x86_64"
+          printf '%s  %s\n' "$TYPE2_RUNTIME_SHA256" "${tmp_dir}/runtime-x86_64" | sha256sum -c -
+          sudo install -m 0644 "${tmp_dir}/runtime-x86_64" /usr/local/share/appimage-runtime-x86_64
+
+      - name: Cache Godot export templates archive
+        # Cached .tpz is verified against pinned GODOT_TEMPLATES_SHA256 before extraction.
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4 # zizmor: ignore[cache-poisoning]
+        with:
+          path: ~/.cache/godot/Godot_v${{ env.GODOT_VERSION }}_export_templates.tpz
+          key: godot-export-templates-tpz-${{ runner.os }}-${{ env.GODOT_VERSION }}-${{ env.GODOT_TEMPLATES_SHA256 }}
+
+      - name: Ensure Godot & export templates (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/godot-bin" "$HOME/.cache/godot"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          godot_bin="$HOME/godot-bin/Godot_v${GODOT_VERSION}_linux.x86_64"
+          curl -fsSL --retry 3 --retry-delay 2 -o "${tmp_dir}/godot.zip" \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          printf '%s  %s\n' "$GODOT_LINUX_SHA256" "${tmp_dir}/godot.zip" | sha256sum -c -
+          unzip -q -o "${tmp_dir}/godot.zip" -d "$HOME/godot-bin"
+          chmod +x "$godot_bin"
+
+          tpl_archive="$HOME/.cache/godot/Godot_v${GODOT_VERSION}_export_templates.tpz"
+          if [[ ! -f "$tpl_archive" ]] || ! printf '%s  %s\n' "$GODOT_TEMPLATES_SHA256" "$tpl_archive" | sha256sum -c - >/dev/null 2>&1; then
+            curl -fsSL --retry 3 --retry-delay 2 -o "$tpl_archive" \
+              "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz"
+            printf '%s  %s\n' "$GODOT_TEMPLATES_SHA256" "$tpl_archive" | sha256sum -c -
+          fi
+
+          tpl_dir="$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}"
+          mkdir -p "${tmp_dir}/godot-tpl" "$tpl_dir"
+          unzip -q -o "$tpl_archive" -d "${tmp_dir}/godot-tpl"
+          mv "${tmp_dir}/godot-tpl/templates/"* "${tpl_dir}/"
+
+      - name: Install pinned SDK, inject version, export & smoke-test
+        env:
+          TAG: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./scripts/install-sdk.sh
+
+          python3 - "$TAG" <<'PY'
+          import pathlib, re, sys
+          tag = sys.argv[1]
+          path = pathlib.Path("project.godot")
+          text = path.read_text(encoding="utf-8")
+          if re.search(r'^config/version=', text, flags=re.MULTILINE):
+              text = re.sub(r'^config/version=.*$', f'config/version="{tag}"', text, count=1, flags=re.MULTILINE)
+          else:
+              text, count = re.subn(r'^(\[application\]\s*\n)', rf'\1config/version="{tag}"\n', text, count=1, flags=re.MULTILINE)
+              if count != 1:
+                  raise SystemExit("error: [application] section not found in project.godot")
+          path.write_text(text, encoding="utf-8")
+          PY
+
+          godot_bin="$HOME/godot-bin/Godot_v${GODOT_VERSION}_linux.x86_64"
+          "$godot_bin" --headless --path . --import
+
+          mkdir -p "game-export/${SLUG}/windows" "game-export/${SLUG}/linux" "game-export/${SLUG}/macos"
+          "$godot_bin" --headless --path . \
+            --export-release "Windows Desktop" "$PWD/game-export/${SLUG}/windows/${WIN_EXE}"
+          "$godot_bin" --headless --path . \
+            --export-release "Linux" "$PWD/game-export/${SLUG}/linux/${SLUG}"
+          "$godot_bin" --headless --path . \
+            --export-release "macOS" "$PWD/game-export/${SLUG}/macos/${SLUG}-macos-raw.zip"
+
+          chmod +x "game-export/${SLUG}/linux/${SLUG}"
+          smoke_log="$(mktemp)"
+          smoke_rc=0
+          timeout 20s "./game-export/${SLUG}/linux/${SLUG}" --headless --quit-after 30 -- --server 127.0.0.1:19999 >"$smoke_log" 2>&1 || smoke_rc=$?
+          cat "$smoke_log"
+          if [[ "$smoke_rc" -ne 0 ]]; then
+            printf '::error::Headless smoke test for %s exited with code %d\n' "$SLUG" "$smoke_rc" >&2
+            exit "$smoke_rc"
+          fi
+          if grep -E "SCRIPT ERROR:|Failed to load GDExtension|Can't open dynamic library" "$smoke_log"; then
+            printf '::error::Headless smoke test for %s reported runtime/GDExtension errors\n' "$SLUG" >&2
+            exit 1
+          fi
+          rm -f "$smoke_log"
+
+      - name: Package Windows (NSIS & zip) and Linux (.deb, .rpm, .AppImage, .tar.gz)
+        env:
+          TAG: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p game-out
+          ./packaging/windows/build-installer.sh \
+            --payload-dir "game-export/${SLUG}/windows" \
+            --version "$TAG" \
+            --product-name "$APP_NAME" \
+            --exe-name "$WIN_EXE" \
+            --uninstall-key "$UNINSTALL_KEY" \
+            --url-scheme "$URL_SCHEME" \
+            --out "game-out/${SLUG}-${TAG}-windows-setup.exe"
+
+          (cd "game-export/${SLUG}/windows" && zip -q -r "$OLDPWD/game-out/${SLUG}-${TAG}-windows.zip" .)
+
+          ./packaging/linux/build-linux-packages.sh \
+            --payload-dir "game-export/${SLUG}/linux" \
+            --icon icon.png \
+            --version "$TAG" \
+            --slug "$SLUG" \
+            --app-name "$APP_NAME" \
+            --url-scheme "$URL_SCHEME" \
+            --homepage "https://github.com/${GAME_REPO}" \
+            --runtime-file /usr/local/share/appimage-runtime-x86_64 \
+            --out-dir game-out
+
+          tar -czf "game-out/${SLUG}-${TAG}-linux.tar.gz" -C "game-export/${SLUG}/linux" .
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: game-assets-win-linux
+          path: game-out/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: game-macos-raw
+          path: game-export/${{ env.SLUG }}/macos/${{ env.SLUG }}-macos-raw.zip
+          if-no-files-found: error
+
+  package-macos:
+    name: Package macOS (.dmg & .zip)
+    needs: [preflight, build]
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag_sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: game-macos-raw
+          path: game-macos-raw
+
+      - name: Build macOS .dmg & signed .zip
+        env:
+          TAG: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p game-out-macos
+          ./packaging/macos/build-dmg.sh \
+            --app-zip "game-macos-raw/${SLUG}-macos-raw.zip" \
+            --version "$TAG" \
+            --app-name "$APP_NAME" \
+            --bundle-id "$BUNDLE_ID" \
+            --url-scheme "$URL_SCHEME" \
+            --out-dmg "game-out-macos/${SLUG}-${TAG}-macos.dmg" \
+            --out-zip "game-out-macos/${SLUG}-${TAG}-macos.zip"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: game-assets-macos
+          path: game-out-macos/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish Release & Provenance
+    needs: [preflight, build, package-macos]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag_sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: game-assets-*
+          path: release-staging
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & provenance subjects
+        id: stage
+        run: |
+          set -euo pipefail
+          (
+            cd release-staging
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+              | LC_ALL=C sort \
+              | xargs sha256sum > SHA256SUMS.txt
+          )
+          cat release-staging/SHA256SUMS.txt
+          {
+            echo 'subjects<<EOF'
+            find release-staging -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' | LC_ALL=C sort
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: ${{ steps.stage.outputs.subjects }}
+
+      - name: Create draft release, upload assets & publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.version }}
+          TAG_SHA: ${{ needs.preflight.outputs.tag_sha }}
+        run: |
+          set -euo pipefail
+          sdk_ver="$(awk -F= '$1 == "SDK_VERSION" {print $2}' .popgun-sdk-version | tr -d "\"'\r")"
+
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          printf '# %s %s\n\nStandalone game release built from `%s@%s` with PopGun Godot SDK `%s`.\n\n## macOS (Homebrew)\n```bash\nbrew tap open-makers/popgun-games\nbrew trust open-makers/popgun-games\nbrew install --cask open-makers/popgun-games/%s\n```\n\nVerify downloads against `SHA256SUMS.txt`.\n' \
+            "$APP_NAME" "$TAG" "$GAME_REPO" "$TAG_SHA" "$sdk_ver" "$SLUG" > "$notes_file"
+
+          if gh release view "$TAG" --json isDraft >/dev/null 2>&1; then
+            is_draft="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"
+            if [[ "$is_draft" == "true" ]]; then
+              gh release delete "$TAG" --yes
+            else
+              printf '::error::Published release %s already exists; refusing to overwrite\n' "$TAG" >&2
+              exit 1
+            fi
+          fi
+
+          gh release create "$TAG" \
+            --draft \
+            --verify-tag \
+            --title "${APP_NAME} ${TAG}" \
+            --notes-file "$notes_file"
+
+          shopt -s nullglob
+          assets=(release-staging/*)
+          gh release upload "$TAG" "${assets[@]}" --clobber
+
+          uploaded="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          for path in "${assets[@]}"; do
+            name="$(basename "$path")"
+            if ! grep -Fxq "$name" <<< "$uploaded"; then
+              printf '::error::Missing uploaded asset: %s\n' "$name" >&2
+              exit 1
+            fi
+          done
+
+          gh release edit "$TAG" --draft=false --latest
